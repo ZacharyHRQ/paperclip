@@ -7475,6 +7475,56 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     }
   });
 
+  it("starts a recovered projectless chat in its own directory when recovery selected a fresh isolated workspace", async () => {
+    await withTempPaperclipHome(async () => {
+      const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+      const heartbeat = heartbeatService(db);
+      const previousSettings = await instanceSettingsService(db).getExperimental();
+      try {
+        await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableIsolatedWorkspaces: true });
+        // A direct agent chat: no project, no project workspace, an agent that builds git worktrees.
+        await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: "responsible-user",
+          conversationState: "active" }).where(eq(issues.id, issueId));
+        const agentCwd = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-chat-agent-cwd-"));
+        await db.update(agents).set({ adapterConfig: { cwd: agentCwd, workspaceStrategy: { type: "git_worktree" } } }).where(eq(agents.id, agentId));
+        // Task recovery committed a fresh isolated workspace for this run after the source run failed.
+        const sourceRunId = randomUUID(), retryIntentId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId, status: "failed",
+          errorCode: "adapter_failed", error: "read ECONNRESET", finishedAt: new Date() });
+        await db.insert(agentWakeupRequests).values({ id: retryIntentId, companyId, agentId, reason: "task_retry",
+          source: "on_demand", status: "coalesced", requestedByActorType: "user", requestedByActorId: "responsible-user",
+          runId, payload: { issueId, taskRetry: { schema: "paperclip.task-retry.v1", generationId: retryIntentId,
+            sourceRunId, actorId: "responsible-user", strategy: "fresh_isolated_workspace" } } });
+        const [queued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        await db.update(heartbeatRuns).set({ contextSnapshot: { ...queued!.contextSnapshot,
+          taskRetryRequestId: retryIntentId, previousRunId: sourceRunId } }).where(eq(heartbeatRuns.id, runId));
+
+        await heartbeat.resumeQueuedRuns();
+        await waitForRunToSettle(heartbeat, runId, 10_000);
+        await heartbeat.waitForRunExecutionDrain(runId);
+
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(run).toMatchObject({ status: "succeeded", errorCode: null });
+        const calls = mockAdapterExecute.mock.calls.filter(([input]) => input.runId === runId);
+        expect(calls).toHaveLength(1);
+        const workspace = (calls[0]![0].context as { paperclipWorkspace: Record<string, unknown> }).paperclipWorkspace;
+        // The chat keeps its own workspace mode: a plain task directory, not a git worktree.
+        expect(workspace).toMatchObject({ mode: "shared_workspace", source: "task_session", worktreePath: null, branchName: null });
+        expect((await fs.stat(String(workspace.cwd))).isDirectory()).toBe(true);
+        // Nothing saved on the chat forces isolation, so the next message starts the same way.
+        const [chat] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(chat).toMatchObject({ projectId: null, projectWorkspaceId: null });
+        expect(chat!.executionWorkspaceSettings?.mode ?? "shared_workspace").toBe("shared_workspace");
+        const stored = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.sourceIssueId, issueId));
+        expect(stored.filter(row => row.strategyType === "git_worktree" || row.mode === "isolated_workspace")).toEqual([]);
+      } finally {
+        await heartbeat.waitForRunExecutionDrain(runId);
+        await instanceSettingsService(db).updateExperimental({ enableAgentChat: previousSettings.enableAgentChat,
+          enableIsolatedWorkspaces: previousSettings.enableIsolatedWorkspaces });
+      }
+    });
+  });
+
   it.each([
     { name: "HTTPS authentication", failures: ["auth"], report: false },
     { name: "SSH alias DNS", failures: ["dns"], report: false },
